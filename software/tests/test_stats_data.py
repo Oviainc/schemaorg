@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+import unittest
+
+import util.paths as paths
+import util.stats as stats
+
+
+class PublicStatsDataTests(unittest.TestCase):
+    """Public statistics data files must use https:// URLs."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.layout = stats.StatsLayout(paths.DefaultInputLayout())
+
+    def test_stats_csv_use_https(self) -> None:
+        failures: list[str] = []
+        for provider in self.layout.providers():
+            for epoch, file_path in self.layout.epochs(provider, ext="csv").items():
+                for row in self.layout._read_csv(file_path):
+                    name = row.get("Name", "")
+                    if not name.startswith("https://"):
+                        failures.append(
+                            f" - Provider: {provider}, Epoch: {epoch.strftime('%Y_%m')}"
+                        )
+                        break
+
+        if failures:
+            joined = "\n".join(failures)
+            self.fail(f"Statistics CSV data contains non-https URLs in:\n{joined}")
+
+    def test_stats_json_use_https(self) -> None:
+        failures: list[str] = []
+        for provider in self.layout.providers():
+            for epoch, file_path in self.layout.epochs(provider, ext="json").items():
+                for entry in self.layout._read_json(file_path):
+                    name = entry.get("Name", "")
+                    if not name.startswith("https://"):
+                        failures.append(
+                            f" - Provider: {provider}, Epoch: {epoch.strftime('%Y_%m')}"
+                        )
+                        break
+
+        if failures:
+            joined = "\n".join(failures)
+            self.fail(f"Statistics JSON data contains non-https URLs in:\n{joined}")
+
+
+if __name__ == "__main__":
+    unittest.main()

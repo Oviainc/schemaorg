@@ -1,96 +1,107 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Tool that handles Markdown conversion and HTML includes in static doc pages."""
 
-"""Tool that handles includes in static html files."""
-
-# Import standard python libraries
-
-import sys
-import os
-import glob
-import re
+from collections.abc import Iterator
 import logging
+from pathlib import Path
+import random
+import re
+import shutil
+
+import markdown2
+
+import util.paths as paths
+import util.schema as schema
+
+log: logging.Logger = logging.getLogger(__name__)
+
+_STATIC_INSERT_MARKER_RE: re.Pattern[str] = re.compile(
+    r"<!-- #### Static Doc Insert", re.IGNORECASE
+)
+
+_MD_DOC_BEGIN: str = """<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+<title>{title} - Schema.org</title>
+
+<!-- #### Static Doc Insert Head goes here -->
+</head><body>
+<!-- #### Static Doc Insert PageHead goes here -->
+<div id="mainContent" class="faq">"""
+
+_MD_DOC_END: str = """</div>\n<!-- #### Static Doc Insert Footer goes here -->\n</body>\n</html>"""
 
 
-# Import schema.org libraries
-if not os.getcwd() in sys.path:
-    sys.path.insert(1, os.getcwd())
-
-import software
-import software.util.schemaversion as schemaversion
-import software.util.fileutils as fileutils
-import software.util.convertmd2htmldocs as convertmd2htmldocs
-
-log = logging.getLogger(__name__)
+_EMPTY_DATE_SEP_RE: re.Pattern[str] = re.compile(
+    r'\s*<span class="sep">\|</span>\s*\{\{versiondate\}\}'
+)
 
 
-def _getInserts():
-    for f_path in glob.glob("./templates/static-doc-inserts/*.html"):
-        fn = os.path.basename(f_path).lower()
-        fn, _ = os.path.splitext(fn)
-        with open(f_path) as input_file:
-            indata = input_file.read()
-        fn = fn[4:]  # drop sdi- from file name
-        indata = indata.replace("{{version}}", schemaversion.getVersion())
-        indata = indata.replace(
-            "{{versiondate}}", schemaversion.getCurrentVersionDate()
+def _getInserts() -> Iterator[tuple[re.Pattern[str], str]]:
+    template_dir: Path = paths.DefaultInputLayout().dir(paths.Domain.STATIC_DOC_INSERTS)
+    version = schema.target_version()
+    version_num = version.number()
+    version_date = version.date()
+    for f_path in template_dir.glob("*.html"):
+        sub = re.escape(f_path.stem.lower().removeprefix("sdi-"))
+        pattern = re.compile(
+            rf"<!-- #### Static Doc Insert {sub} .* -->", re.IGNORECASE
         )
-        indata = indata.replace("{{docsdir}}", "/docs")
-        yield (fn, indata)
+        raw = f_path.read_text(encoding="utf-8")
+        if version_date is None:
+            raw = _EMPTY_DATE_SEP_RE.sub("", raw)
+        indata = (
+            raw.replace("{{version}}", version_num)
+            .replace("{{versiondate}}", version_date or "")
+            .replace("{{docsdir}}", "/docs")
+        )
+        yield pattern, indata
 
 
-class Replacer:
-    def __init__(self, destdir):
-        self.inserts = dict(_getInserts())
-        self.destdir = destdir
+def _convert_md_docs(doc_dir: Path) -> None:
+    """Convert all Markdown files in doc_dir to HTML in place and remove the .md copies."""
+    for md_path in doc_dir.glob("*.md"):
+        text = md_path.read_text(encoding="utf-8")
+        rng_state = random.getstate()
+        try:
+            # Deterministic markdown2 email obfuscation across releases.
+            random.seed(42)
+            md_html = str(markdown2.markdown(text))
+        finally:
+            random.setstate(rng_state)
 
-    def insertcopy(self, doc, docdata=None):
-        """Apply all substitutions defined in self.inserts to a file.
-
-        The resulting output is written to a path in `destdir` based on the path `doc`.
-
-        Parameters:
-            doc (str): path to the file to load, only used if docdata is None.
-            docdata (str): data to apply the replacement, if empty, data is loaded from doc.
-        """
-        if not docdata:
-            with open(doc) as docfile:
-                docdata = docfile.read()
-
-        if re.search("<!-- #### Static Doc Insert", docdata, re.IGNORECASE):
-            for sub in self.inserts:
-                subpattern = re.compile(
-                    "<!-- #### Static Doc Insert %s .* -->" % sub, re.IGNORECASE
-                )
-                docdata = subpattern.sub(self.inserts.get(sub), docdata, re.IGNORECASE)
-
-            targetfile = os.path.join(self.destdir, os.path.basename(doc))
-            with open(targetfile, "w") as outfile:
-                outfile.write(docdata)
+        output_path = doc_dir / f"{md_path.stem}.html"
+        output_path.write_text(
+            f"{_MD_DOC_BEGIN.format(title=md_path.stem.title())}{md_html}{_MD_DOC_END}",
+            encoding="utf-8",
+        )
+        md_path.unlink()
 
 
-SRCDIR = "./docs"
-DESTDIR = "./software/site/docs"
-
-
-def htmlinserts(destdir: str):
-    """Perform susbstitions on all HTML files in DESTDIR."""
+def htmlinserts(destdir: str | Path) -> None:
+    """Perform static header/footer substitutions on all HTML files in destdir."""
     log.info("Adding header/footer templates to all html files")
-    docs = glob.glob(os.path.join(destdir, "*.html"))
-    replacer = Replacer(destdir=destdir)
-    for doc in docs:
-        replacer.insertcopy(doc)
-    log.info("Added to %d files" % len(docs))
+    dest_path = Path(destdir)
+    docs = sorted(dest_path.glob("*.html"))
+    inserts = list(_getInserts())
+    for doc_path in docs:
+        data = doc_path.read_text(encoding="utf-8")
+        if _STATIC_INSERT_MARKER_RE.search(data):
+            for pattern, insert_content in inserts:
+                data = pattern.sub(insert_content, data)
+            doc_path.write_text(data, encoding="utf-8")
+    log.info("Added to %d files", len(docs))
 
 
-def copyFiles(srcdir: str, destdir: str):
+def copyFiles(srcdir: str | Path, destdir: str | Path) -> None:
     """Copy and complete all the static document pages."""
-    fileutils.mycopytree(srcdir, destdir)
+    dest_path = Path(destdir)
+    shutil.copytree(srcdir, dest_path, dirs_exist_ok=True)
     log.info("Converting .md docs to html")
-    convertmd2htmldocs.mddocs(DESTDIR, DESTDIR)
-    htmlinserts(destdir=destdir)
+    _convert_md_docs(dest_path)
+    htmlinserts(dest_path)
     log.info("Done")
 
 
 if __name__ == "__main__":
-    copyFiles(SRCDIR, DESTDIR)
+    copyFiles("./docs", "./software/site/docs")

@@ -1,158 +1,131 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Export a CSV summary of examples linked to one or more schema.org terms."""
+
+from __future__ import annotations
 
 import argparse
-import io
-import os
-import sys
+from collections.abc import Iterable, Sequence
+import csv
+from pathlib import Path
 
-if not (sys.version_info.major == 3 and sys.version_info.minor > 5):
-    print(
-        "Python version %s.%s not supported version 3.6 or above required - exiting"
-        % (sys.version_info.major, sys.version_info.minor)
-    )
-    sys.exit(1)
+from rdflib import URIRef
 
-
-for path in [
-    os.getcwd(),
-    "software/Util",
-    "software/SchemaTerms",
-    "software/SchemaExamples",
-]:
-    sys.path.insert(1, path)  # Pickup libs from local  directories
-
-from sdotermsource import SdoTermSource
-from schemaexamples import SchemaExamples
+from schemaorg import constants
+from schemaorg.graph_loader import GraphLoader
+from schemaorg.layout import InputLayout, Issues
+from schemaorg.model import Vocabulary, VocabularyLoader
+from schemaorg.sdo_uri import SdoUri
+from SchemaExamples.schemaexamples import Example, SchemaExamples
 
 
-if not SdoTermSource.SOURCEGRAPH:
-    print("Loading triples files")
-    SdoTermSource.loadSourceGraph("default")
-    print(
-        "loaded %s triples - %s terms"
-        % (len(SdoTermSource.sourceGraph()), len(SdoTermSource.getAllTerms()))
-    )
-
-workingterms = []
+def _load_default_vocab() -> tuple[int, Vocabulary]:
+    files = Issues(InputLayout(constants.PROJECT_ROOT)).get_ttl_files()
+    graph = GraphLoader.load(files)
+    return len(graph), VocabularyLoader(graph).load()
 
 
-def getterms(term, recursive):
-    global workingterms
+def _add_subterms(
+    vocab: Vocabulary, uri: URIRef, seen: set[str], result: list[str]
+) -> None:
+    for sub_uri in vocab.subs.get(uri, ()):
+        sub_id = SdoUri(sub_uri).term_name()
+        if sub_id not in seen:
+            seen.add(sub_id)
+            result.append(sub_id)
+        if vocab.term(sub_uri) is not None:
+            _add_subterms(vocab, sub_uri, seen, result)
 
-    termlist = []
-    for ts in term:
-        termlist.extend(ts)
 
-    for t in termlist:
-        term = SdoTermSource.getTerm(t)
-        if not term:
-            print("No such term: %s" % t)
+def getterms(
+    terms: Iterable[str],
+    recursive: bool,
+    vocab: Vocabulary | None = None,
+) -> list[str]:
+    loaded = vocab if vocab is not None else _load_default_vocab()[1]
+    result: list[str] = []
+    seen: set[str] = set()
+
+    for term_name in terms:
+        term = loaded.term(term_name)
+        if term is None:
+            print(f"No such term: {term_name}")
             continue
-        addtoworking(term.id)
-
+        if term.id not in seen:
+            seen.add(term.id)
+            result.append(term.id)
         if recursive:
-            addrecursive(term)
+            _add_subterms(loaded, term.uri, seen, result)
+
+    return result
 
 
-def addtoworking(term):
-    global workingterms
-    if term not in workingterms:
-        workingterms.append(term)
-
-
-def addrecursive(term):
-    for t in term.subs:
-        addtoworking(t)
-        addrecursive(SdoTermSource.getTerm(t))
-
-
-def getexamples(terms):
-    for t in terms:
-        examples = SchemaExamples.examplesForTerm(t)
-        addtoworkingex(examples)
-
-
-workingex = []
-
-
-def addtoworkingex(examples):
-    for e in examples:
-        if e not in workingex:
-            workingex.append(e)
-
-
-def buildoutput(workingex, fname):
-    workingex = sorted(workingex, key=lambda x: (x.keyvalue))
-
-    buildcsvoutput(workingex, fname)
-
-
-def buildcsvoutput(workingex, fname):
-    import csv
-
-    if not fname.endswith(".csv"):
-        fname = fname + ".csv"
-
-    data = []
-    fields = ["Example Id", "Source File", "Linked to Terms"]
-    for e in workingex:
-        row = {}
-        row["Example Id"] = e.keyvalue
-        row["Source File"] = e.getMeta("source")
-        row["Linked to Terms"] = array2str(e.terms)
-        data.append(row)
-
-    csvout = io.StringIO()
-    print("examples4term: Writing to: %s" % fname)
-
-    csvfile = open(fname, "w", encoding="utf8")
-    writer = csv.DictWriter(
-        csvout, fieldnames=fields, quoting=csv.QUOTE_ALL, lineterminator="\n"
+def getexamples(
+    terms: Iterable[str],
+    examples: SchemaExamples | None = None,
+) -> list[Example]:
+    loaded = (
+        examples
+        if examples is not None
+        else SchemaExamples.from_layout(InputLayout(constants.PROJECT_ROOT))
     )
-    writer.writeheader()
-    for row in data:
-        writer.writerow(row)
-    csvfile.write(csvout.getvalue())
-    csvfile.close()
+    return sorted(
+        {e for t in terms for e in loaded.examplesForTerm(t)},
+        key=lambda e: e.keyvalue,
+    )
 
 
-def array2str(ar):
-    if not ar or not len(ar):
-        return ""
-    buf = []
-    first = True
-    for i in ar:
-        if first:
-            first = False
-        else:
-            buf.append(", ")
-        buf.append(i)
-    return "".join(buf)
+def buildcsvoutput(examples: Iterable[Example], fname: str | Path) -> None:
+    output_path = Path(fname)
+    if output_path.suffix != ".csv":
+        output_path = output_path.with_name(f"{output_path.name}.csv")
+
+    fields = ["Example Id", "Source File", "Linked to Terms"]
+    rows = [
+        {
+            "Example Id": e.keyvalue,
+            "Source File": e.getMeta("source"),
+            "Linked to Terms": ", ".join(e.terms),
+        }
+        for e in examples
+    ]
+
+    print(f"examples4term: Writing to: {output_path}")
+    with output_path.open("w", encoding="utf-8", newline="") as csvfile:
+        writer = csv.DictWriter(
+            csvfile, fieldnames=fields, quoting=csv.QUOTE_ALL, lineterminator="\n"
+        )
+        writer.writeheader()
+        writer.writerows(rows)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "-t",
         "--term",
         required=True,
         default=[],
-        action="append",
-        nargs="*",
-        help="Term to use(repeatable)",
+        action="extend",
+        nargs="+",
+        help="Term to use (repeatable)",
     )
     parser.add_argument(
         "-r",
         "--recursive",
-        default=False,
         action="store_true",
-        help="Use tern=m and subtypes",
+        help="Use term and subtypes",
     )
-    parser.add_argument("-o", "--output", required=True, help="csv output file")
-    args = parser.parse_args()
+    parser.add_argument("-o", "--output", required=True, help="CSV output file")
+    args = parser.parse_args(argv)
 
-    getterms(args.term, args.recursive)
-    getexamples(workingterms)
-    fname = args.output
-    buildoutput(workingex, fname)
+    print("Loading triples files")
+    triple_count, vocab = _load_default_vocab()
+    print(f"loaded {triple_count} triples - {len(vocab.all_terms())} terms")
+
+    terms = getterms(args.term, args.recursive, vocab=vocab)
+    examples = getexamples(terms)
+    buildcsvoutput(examples, args.output)
+
+
+if __name__ == "__main__":
+    main()

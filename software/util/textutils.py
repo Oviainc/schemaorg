@@ -1,46 +1,27 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+from __future__ import annotations
 
 import re
 
+_HTML_TAG_RE: re.Pattern[str] = re.compile(r"<[^<]+?>")
+_SENTENCE_END_RE: re.Pattern[str] = re.compile(r"[.!?](\s|$)")
 
-def StripHtmlTags(source):
+
+def StripHtmlTags(source: str) -> str:
     """Strip all HTML tags from source."""
-    if source and len(source) > 0:
-        return re.sub("<[^<]+?>", "", source)
-    return ""
+    return _HTML_TAG_RE.sub("", source) if source else ""
 
 
-def ShortenOnSentence(source, lengthHint=250):
-    """Shorten source at a sentence boundary.
+def ShortenOnSentence(source: str, lengthHint: int = 250) -> str:
+    """Shorten source at a sentence boundary near the lengthHint."""
+    if not source:
+        return ""
+    source = source.strip()
+    if len(source) <= lengthHint:
+        return source
 
-    Args:
-      source: input text to shorten.
-      lengthHint: length at which the input should be shortened.
-    Returns:
-      shortened text
-    """
-    if source and len(source) > lengthHint:
-        source = source.strip()
-        sentEnd = re.compile("[.!?]")
-        sentList = sentEnd.split(source)
-        com = ""
-        count = 0
-        while count < len(sentList):
-            if count > 0:
-                if len(com) < len(source):
-                    com += source[len(com)]
-            com += sentList[count]
-            count += 1
-            if count == len(sentList):
-                if len(com) < len(source):
-                    com += source[len(source) - 1]
-            if len(com) > lengthHint:
-                if len(com) < len(source):
-                    com += source[len(com)]
-                break
+    for match in _SENTENCE_END_RE.finditer(source):
+        end_pos = match.start() + 1
+        if end_pos > lengthHint:
+            return f"{source[:end_pos]}.."
 
-        if len(source) > len(com) + 1:
-            com += ".."
-        source = com
-    return source
+    return f"{source[:lengthHint]}.."

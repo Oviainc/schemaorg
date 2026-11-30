@@ -1,169 +1,250 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+from __future__ import annotations
 
-# Import standard python libraries
-
-import collections
+from collections.abc import Iterable, Sequence
 import datetime
 import logging
-import multiprocessing
-import os
-import re
-import sys
+from pathlib import Path
 import time
+from typing import Any
+import unicodedata
+
+from schemaorg.collaborators import CollaboratorRegistry
+from schemaorg.graph_loader import GraphLoader
+from schemaorg.jsonld_slice import TermJsonLdIndex
+from schemaorg.layout import Issues, Releases
+from schemaorg.layout.stats_layout import StatsProvider
+from schemaorg.model import VocabularyLoader
+from schemaorg.template_renderer import TemplateRenderer
+from schemaorg.term_view import TermKind, TermView, TermViewCatalog
+import SchemaExamples.schemaexamples as schemaexamples
+import util.fileutils as fileutils
+import util.paths as paths
+import util.pretty_logger as pretty_logger
+import util.schema as schema
+import util.stats as stats
+
+log: logging.Logger = logging.getLogger(__name__)
 
 
-# Import schema.org libraries
-if not os.getcwd() in sys.path:
-    sys.path.insert(1, os.getcwd())
-
-import software
-import software.util.schemaglobals as schemaglobals
-import software.util.fileutils as fileutils
-import software.util.pretty_logger as pretty_logger
-import software.util.jinga_render as jinga_render
-import software.util.pretty_logger as pretty_logger
-
-
-import software.SchemaTerms.sdotermsource as sdotermsource
-import software.SchemaTerms.sdoterm as sdoterm
-import software.SchemaExamples.schemaexamples as schemaexamples
-
-
-log = logging.getLogger(__name__)
-
-
-def termFileName(termid):
-    """Generate filename for term page.
-
-    Parameters:
-      termid (str): term identifier.
-    Returns:
-      File path the term page should be generated at.
-    """
-    path_components = [schemaglobals.getOutputDir(), "terms"]
-    if re.match("^[a-z].*", termid):
-        path_components.append("properties")
-    elif re.match("^[0-9A-Z].*", termid):
-        path_components.append("types")
+def termFileName(termid: str) -> Path:
+    """Generate path for term page."""
+    if not termid:
+        raise ValueError("Empty term_id")
+    first = termid[0]
+    if first.islower():
+        sub_dir = "properties"
+    elif first.isupper() or first.isdigit():
+        sub_dir = "types"
     else:
-        raise ValueError("Invalid terminid: '" + termid + "'")
-    path_components.append(termid[0])
-    directory = os.path.join(*path_components)
-    fileutils.checkFilePath(directory)
-    filename = termid + ".html"
-    return os.path.join(directory, filename)
+        raise ValueError(f"Invalid term_id: '{termid}'")
 
-
-# This template will be used ~2800 times, so we reuse it.
-TEMPLATE = jinga_render.GetJinga().get_template("terms/TermPage.j2")
-
-
-def termtemplateRender(term, examples, json):
-    """Render the term with examples and associated JSON.
-
-    Parameters:
-      term (sdoterm.SdoTerm): term to generate the page for
-      examples (schemaexamples.Example): collection of examples for the term.
-    Returns:
-      string with the generate web-page.
-    """
-    assert isinstance(term, sdoterm.SdoTerm)
-    for ex in examples:
-        exselect = ["", "", "", ""]
-        if ex.hasHtml():
-            exselect[0] = "selected"
-        elif ex.hasMicrodata():
-            exselect[1] = "selected"
-        elif ex.hasRdfa():
-            exselect[2] = "selected"
-        elif ex.hasJsonld():
-            exselect[3] = "selected"
-        ex.exselect = exselect
-
-    extra_vars = {
-        "title": term.label,
-        "menu_sel": "Schemas",
-        "home_page": "False",
-        "BUILDOPTS": schemaglobals.BUILDOPTS,
-        "docsdir": schemaglobals.TERMDOCSDIR,
-        "term": term,
-        "jsonldPayload": json,
-        "examples": examples,
-    }
-    return jinga_render.templateRender(
-        template_path=None, extra_vars=extra_vars, template_instance=TEMPLATE
+    return paths.DefaultOutputLayout().file(
+        paths.Domain.TERMS, f"{sub_dir}/{first}/{termid}.html"
     )
 
 
-def RenderAndWriteSingleTerm(term_key):
-    """Renders a single term and write the result into a file.
+def _load_bundle(
+    release_file: Path | None = None,
+) -> tuple[TermViewCatalog, TermJsonLdIndex]:
+    input_layout = paths.DefaultInputLayout()
+    jsonld_file: Path | None = None
+    if release_file is not None:
+        ttl_files: Sequence[Path] = [release_file]
+        candidate = release_file.with_suffix(".jsonld")
+        if candidate.is_file():
+            jsonld_file = candidate
+    else:
+        releases = Releases(input_layout, schema.VERSION)
+        target = schema.target_version()
+        rel_ttl = releases.file(target)
+        if rel_ttl.is_file():
+            ttl_files = [rel_ttl]
+            candidate = releases.file(target, extension=".jsonld")
+            if candidate.is_file():
+                jsonld_file = candidate
+        else:
+            ttl_files = Issues(input_layout).get_ttl_files()
 
-    Parameters:
-      term_key (str): key for the term.
-    """
-
-    with pretty_logger.BlockLog(
-        logger=log, message=f"Generate term {term_key}", timing=True, displayStart=False
-    ) as block:
-        term = sdotermsource.SdoTermSource.getTerm(term_key, expanded=True)
-        if not term:
-            log.error(f"No such term: {term_key}")
-            return 0
-        if (
-            term.termType == sdoterm.SdoTermType.REFERENCE
-        ):  # Don't create pages for reference types
-            return 0
-        try:
-          examples = schemaexamples.SchemaExamples.examplesForTerm(term.id)
-          json = sdotermsource.SdoTermSource.getTermAsRdfString(
-              term.id, "json-ld", full=True
-          )
-          pageout = termtemplateRender(term, examples, json)
-          with open(termFileName(term.id), "w", encoding="utf8") as outfile:
-              outfile.write(pageout)
-        except Exception as e:
-            e.add_note(f"Term definition: {term}")
-            raise
-    return block.elapsed
+    graph = GraphLoader.load(ttl_files)
+    vocab = VocabularyLoader(graph, version=schema.target_version()).load()
+    collaborators = CollaboratorRegistry.from_layout(input_layout, vocab)
+    catalog = TermViewCatalog.from_graph(graph, vocab, collaborators)
+    jsonld_index = TermJsonLdIndex.from_graph(graph, jsonld_file=jsonld_file)
+    return catalog, jsonld_index
 
 
-def _buildTermIds(pair):
-    shard, term_ids = pair
-    pretty_logger.MakeRootLogPretty(shard=shard)
-    for term_id in term_ids:
-        try:
-            RenderAndWriteSingleTerm(term_id)
-        except Exception as e:
-            e.add_note(f"While building term_id {term_id}")
-            raise
+class TermPageRenderer:
+    """Encapsulates the rendering and file-writing operations for terms."""
+
+    def __init__(
+        self,
+        stats_providers: Sequence[StatsProvider],
+        term_docs_dir: str,
+        build_opts: Sequence[str] = (),
+        examples: schemaexamples.SchemaExamples | None = None,
+        catalog: TermViewCatalog | None = None,
+        jsonld_index: TermJsonLdIndex | None = None,
+        template_renderer: TemplateRenderer | None = None,
+    ) -> None:
+        if template_renderer is not None and build_opts:
+            raise ValueError(
+                "Cannot pass both template_renderer and non-empty build_opts"
+            )
+        self.stats_providers = stats_providers
+        self.term_docs_dir = term_docs_dir
+        self.examples = examples
+        self.catalog = catalog
+        self.jsonld_index = jsonld_index
+        self.template_renderer = template_renderer or TemplateRenderer(
+            paths.DefaultInputLayout(),
+            schema.target_version(),
+            build_opts,
+        )
+        self.template = self.template_renderer.get_template(
+            "terms/TermPage.j2"
+        )
+
+    def termtemplateRender(
+        self,
+        term: TermView,
+        examples: Sequence[schemaexamples.Example],
+        json: str,
+    ) -> str:
+        """Render the term with examples and associated JSON."""
+        assert isinstance(term, TermView)
+        stats_badges = []
+        if term.uri:
+            cleaned_uri = unicodedata.normalize("NFC", term.uri.strip())
+            for provider in self.stats_providers:
+                if badge := provider.stats_map.get(cleaned_uri):
+                    stats_badges.append({
+                        "provider_name": provider.name,
+                        "badge": badge,
+                        "date": provider.date,
+                        "description": provider.description,
+                    })
+        extra_vars: dict[str, Any] = {
+            "title": term.label,
+            "docsdir": self.term_docs_dir,
+            "term": term,
+            "jsonldPayload": json,
+            "examples": examples,
+            "stats_badges": stats_badges,
+        }
+        return self.template_renderer.render(self.template, extra_vars)
+
+    def RenderAndWriteSingleTerm(self, term_key: str) -> None:
+        """Render a single term and write the result into a file."""
+        with pretty_logger.BlockLog(
+            logger=log,
+            message=f"Generate term {term_key}",
+            timing=True,
+            displayStart=False,
+        ):
+            if self.catalog is None or self.jsonld_index is None:
+                self.catalog, self.jsonld_index = _load_bundle()
+            term = self.catalog.get(term_key)
+            if not term:
+                log.error("No such term: %s", term_key)
+                return
+            if term.termType == TermKind.REFERENCE:
+                return
+            try:
+                if self.examples is None:
+                    self.examples = schemaexamples.SchemaExamples.from_layout(
+                        paths.DefaultInputLayout()
+                    )
+                examples = self.examples.examplesForTerm(term.id)
+                json_str = self.jsonld_index.render_for(term)
+                pageout = self.termtemplateRender(term, examples, json_str)
+                termFileName(term.id).write_text(pageout, encoding="utf-8")
+            except Exception as e:
+                e.add_note(f"Term definition: {term.id}")
+                raise
 
 
-def buildTerms(term_ids):
-    """Build the rendered version for a collection of terms.
-
-    As this is rather CPU intensive, we shard the work into as many processes
-    as there are CPUs.
-    """
-
+def buildTerms(
+    term_ids: Iterable[str],
+    config: dict[str, Any] | None = None,
+    catalog: TermViewCatalog | None = None,
+    jsonld_index: TermJsonLdIndex | None = None,
+) -> None:
+    """Build the rendered version for a collection of terms."""
     tic = time.perf_counter()
-    if any(filter(fileutils.isAll, term_ids)):
-        log.info("Loading all term identifiers")
-        term_ids = sdotermsource.SdoTermSource.getAllTerms(suppressSourceLinks=True)
 
-    if not term_ids:
-        return
+    if config is None:
+        config = {
+            "stats_providers": stats.get_stats_providers(),
+            "build_opts": schema.config.BUILDOPTS,
+            "term_docs_dir": schema.constants.TERMDOCSDIR,
+            "target_version": schema.config.TARGET_VERSION,
+            "output_dir": schema.config.OUTPUTDIR,
+        }
 
-    shard_numbers = multiprocessing.cpu_count()
-    with pretty_logger.BlockLog(
-        logger=log,
-        message=f"Building {len(term_ids)} term pages with {shard_numbers} shards.",
-    ):
-        sharded_terms = collections.defaultdict(list)
-        for n, term_id in enumerate(term_ids):
-            sharded_terms[n % shard_numbers].append(term_id)
+    orig_target = schema.config.TARGET_VERSION
+    orig_output = schema.config.OUTPUTDIR
+    try:
+        if config.get("target_version") is not None:
+            schema.config.TARGET_VERSION = config["target_version"]
+        if config.get("output_dir") is not None:
+            schema.config.OUTPUTDIR = config["output_dir"]
 
-        with multiprocessing.Pool() as pool:
-            pool.map(_buildTermIds, sharded_terms.items())
+        release_file = config.get("release_file")
+        if catalog is None or jsonld_index is None:
+            catalog, jsonld_index = _load_bundle(
+                Path(release_file).resolve()
+                if release_file is not None
+                else None
+            )
+
+        raw_ids = list(term_ids)
+        if any(fileutils.isAll(tid) for tid in raw_ids):
+            log.info("Loading all term identifiers")
+            term_list = [v.id for v in catalog.all_views()]
+        else:
+            term_list = raw_ids
+
+        if not term_list:
+            return
+
+        examples = config.get("examples")
+        if examples is None:
+            examples = schemaexamples.SchemaExamples.from_layout(
+                paths.DefaultInputLayout()
+            )
+
+        template_renderer = config.get("template_renderer")
+        if template_renderer is not None and config.get("build_opts"):
+            raise ValueError(
+                "Cannot pass both template_renderer and non-empty build_opts"
+            )
+        if template_renderer is None:
+            template_renderer = TemplateRenderer(
+                paths.DefaultInputLayout(),
+                schema.target_version(),
+                config.get("build_opts", ()),
+            )
+
+        renderer = TermPageRenderer(
+            stats_providers=config["stats_providers"],
+            term_docs_dir=config["term_docs_dir"],
+            examples=examples,
+            catalog=catalog,
+            jsonld_index=jsonld_index,
+            template_renderer=template_renderer,
+        )
+        with pretty_logger.BlockLog(
+            logger=log,
+            message=f"Building {len(term_list)} term pages.",
+        ):
+            for term_id in term_list:
+                try:
+                    renderer.RenderAndWriteSingleTerm(term_id)
+                except Exception as e:
+                    e.add_note(f"While building term_id {term_id}")
+                    raise
+    finally:
+        schema.config.TARGET_VERSION = orig_target
+        schema.config.OUTPUTDIR = orig_output
     elapsed = datetime.timedelta(seconds=time.perf_counter() - tic)
-    log.info(f"{len(term_ids)} Terms generated in {elapsed} seconds")
+    log.info("%d Terms generated in %s seconds", len(term_list), elapsed)

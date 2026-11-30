@@ -3,12 +3,26 @@
 <div id="infoblock" class="jumptarget" title="Details">
   <!-- Label /  termType  / canonical URI -->
     <div id="infohead">
-        <h1>{{ term.label }}</h1>
+        <h1 class="page-title">{{ term.label }}</h1>
         <div class="infotype">A Schema.org {{ TERMTYPE }}</div>
+        {% if stats_badges %}
+        <div class="public-stats-row">
+            Usage: 
+            {% for stat in stats_badges %}
+            <a href="/docs/usage_stats.html" class="public-stats-pill-link">
+                <span class="public-stats-pill hover-tooltip" aria-label="{{ stat.description }}">
+                    {{ stat.badge }} Domains
+                    <span class="tooltiptext">{{ stat.description }}</span>
+                </span>
+            </a>
+            ({{ stat.provider_name }} - {{ stat.date }}){% if not loop.last %}, {% endif %}
+            {% endfor %}
+        </div>
+        {% endif %}
         <!-- Pending/retired/term in section -->
         {% if term.superseded %}<br/><em><strong>Note:</strong> This term has been <a href="#supersededby">superseded</a>.</em>{% endif %}
         {% if term.pending %}<br/><em>This term is in the "new" area - implementation feedback and adoption from applications and websites can help improve our definitions.</em>
-        {% elif term.retired %}<br/><strong>Note:</strong> This term has been <strong><a title="this term has been retired from the vocabulary" href="docs/attic.home.html">retired</a></strong> from the vocabulary.</span>
+        {% elif term.retired %}<br/><strong>Note:</strong> This term has been <strong><a title="this term has been retired from the vocabulary" href="docs/attic.home.html">retired</a></strong> from the vocabulary.
         {% elif term.extLayer %}<em>Defined in the <a href="/docs/{{term.extLayer}}.home.html">{{term.extLayer}}</a> section.</em>
         {% endif %}
     </div>
